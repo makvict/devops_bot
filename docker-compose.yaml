@@ -1,0 +1,66 @@
+services:
+  db:
+    build: ./db
+    image: db_image
+    container_name: db_master
+    environment:
+      POSTGRES_DB: ${DB_DATABASE}
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - master_data:/var/lib/postgresql/data
+    networks:
+      - app-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_DATABASE}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: always
+  db_repl:
+    build: ./db_repl
+    image: db_repl_image
+    container_name: db_replica
+    environment:
+      MASTER_HOST: db
+      MASTER_PORT: 5432
+      REPL_USER: repl_user
+      REPL_PASSWORD: repl_pass
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - replica_data:/var/lib/postgresql/data
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - app-net
+    restart: always
+  bot:
+    build: ./bot
+    image: bot_image
+    container_name: bot
+    environment:
+      TOKEN: ${TOKEN}
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_DATABASE: ${DB_DATABASE}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      RM_HOST: db
+      RM_PORT: 22
+      RM_USER: ${DB_USER}
+      RM_PASSWORD: ${DB_PASSWORD}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - app-net
+    restart: always
+
+networks:
+  app-net:
+    driver: bridge
+
+volumes:
+  master_data:
+  replica_data:

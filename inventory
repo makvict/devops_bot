@@ -1,0 +1,23 @@
+[db_master]
+master ansible_host=192.168.253.194
+
+[db_replica]
+replica ansible_host=192.168.253.196
+
+[bot]
+bot_host ansible_host=192.168.253.191
+
+[all:vars]
+ansible_user=makushenko-victor
+ansible_ssh_common_args='-o StrictHostKeyChecking=no'
+
+db_name=db
+db_user=bot_user
+db_password=bot_pass
+repl_user=repl_user
+repl_password=repl_pass
+
+master_ip=192.168.253.194
+
+bot_repo=https://github.com/makvict/devops_bot.git
+bot_branch=master

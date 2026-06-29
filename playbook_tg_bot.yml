@@ -1,0 +1,227 @@
+- name: master PostgreSQL
+  hosts: db_master
+  become: yes
+  vars:
+    pg_version: "14"
+  tasks:
+    - name: PostgreSQL
+      apt:
+        name:
+          - postgresql
+          - postgresql-contrib
+          - python3-psycopg2
+        update_cache: yes
+        state: present
+
+    - name: Run PostgreSQL
+      service:
+        name: postgresql
+        state: started
+        enabled: yes
+
+    - name: (postgresql.conf)
+      blockinfile:
+        path: "/etc/postgresql/{{ pg_version }}/main/postgresql.conf"
+        marker: "# {mark} ANSIBLE REPLICATION CONFIG"
+        block: "{{ lookup('file', 'config-postgresql') }}"
+      notify: restart postgresql
+
+    - name: (pg_hba.conf)
+      blockinfile:
+        path: "/etc/postgresql/{{ pg_version }}/main/pg_hba.conf"
+        marker: "# {mark} ANSIBLE HBA RULES"
+        block: "{{ lookup('file', 'pg_hba.conf') }}"
+
+    - name: restart PostgreSQL
+      service:
+        name: postgresql
+        state: restarted
+
+    - name: wait PostgreSQL in net
+      wait_for:
+        host: "{{ master_ip }}"
+        port: 5432
+        timeout: 30
+
+    - name: role repl
+      become_user: postgres
+      community.postgresql.postgresql_user:
+        name: "{{ repl_user }}"
+        password: "{{ repl_password }}"
+        role_attr_flags: REPLICATION,LOGIN
+
+    - name: bd
+      become_user: postgres
+      community.postgresql.postgresql_db:
+        name: "{{ db_name }}"
+        state: present
+
+    - name: user bd
+      become_user: postgres
+      community.postgresql.postgresql_user:
+        name: "{{ db_user }}"
+        password: "{{ db_password }}"
+        db: "{{ db_name }}"
+
+
+    - name: emails
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        db: "{{ db_name }}"
+        query: >
+          CREATE TABLE IF NOT EXISTS emails (
+            id SERIAL PRIMARY KEY, email TEXT NOT NULL);
+
+    - name: phone_numbers
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        db: "{{ db_name }}"
+        query: >
+          CREATE TABLE IF NOT EXISTS phone_numbers (
+            id SERIAL PRIMARY KEY, phone_number TEXT NOT NULL);
+
+    - name: grant all
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        db: "{{ db_name }}"
+        query: >
+          GRANT ALL ON ALL TABLES IN SCHEMA public TO {{ db_user }};
+          GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO {{ db_user }};
+    - name: privelege for statistic repl (pg_monitor)
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        db: "{{ db_name }}"
+        query: "GRANT pg_monitor TO {{ db_user }};"
+    - name: repl slot
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        db: postgres
+        query: >
+          SELECT pg_create_physical_replication_slot('replica_slot')
+          WHERE NOT EXISTS (
+            SELECT 1 FROM pg_replication_slots
+            WHERE slot_name='replica_slot');
+
+  handlers:
+    - name: restart postgresql
+      service:
+        name: postgresql
+        state: restarted
+
+
+
+- name: repl PostgreSQL
+  hosts: db_replica
+  become: yes
+  vars:
+    pg_version: "14"
+    pg_data: "/var/lib/postgresql/{{ pg_version }}/main"
+  tasks:
+    - name: install PostgreSQL
+      apt:
+        name:
+          - postgresql
+          - postgresql-contrib
+        update_cache: yes
+        state: present
+
+    - name: stop PostgreSQL
+      service:
+        name: postgresql
+        state: stopped
+
+    - name: copy .pgpass for pg_basebackup
+      copy:
+        src: pgpass
+        dest: /var/lib/postgresql/.pgpass
+        owner: postgres
+        group: postgres
+        mode: '0600'
+
+    - name: clear pg_data
+      become_user: postgres
+      shell: "rm -rf {{ pg_data }}/*"
+
+    - name: pg_basebackup in master
+      become_user: postgres
+      shell: >
+        pg_basebackup -h {{ master_ip }} -p 5432 -U {{ repl_user }}
+        -D {{ pg_data }} -Fp -Xs -P -R -S replica_slot
+      environment:
+        PGPASSFILE: /var/lib/postgresql/.pgpass
+
+    - name: run repl PostgreSQL
+      service:
+        name: postgresql
+        state: started
+        enabled: yes
+
+
+
+
+
+- name:  Telegram bot
+  hosts: bot
+  become: yes
+  vars:
+    bot_dir: /opt/tg_bot
+  tasks:
+    - name: install packets
+      apt:
+        name:
+          - python3
+          - python3-pip
+          - python3-venv
+          - git
+          - libpq-dev
+        update_cache: yes
+        state: present
+
+    - name: Clone with GitHub (master)
+      git:
+        repo: "{{ bot_repo }}"
+        version: "{{ bot_branch }}"
+        dest: "{{ bot_dir }}"
+        force: yes
+
+    - name: create venv
+      pip:
+        requirements: "{{ bot_dir }}/requirements.txt"
+        virtualenv: "{{ bot_dir }}/venv"
+        virtualenv_command: python3 -m venv
+
+    - name: create .env
+      copy:
+        dest: "{{ bot_dir }}/.env"
+        content: |
+          TOKEN={{ bot_token }}
+          DB_HOST={{ master_ip }}
+          DB_PORT=5432
+          DB_DATABASE={{ db_name }}
+          DB_USER={{ db_user }}
+          DB_PASSWORD={{ db_password }}
+        mode: '0600'
+
+    - name: create service for tg bot
+      copy:
+        dest: /etc/systemd/system/tgbot.service
+        content: |
+          [Unit]
+          Description=Telegram Bot
+          After=network.target
+
+          [Service]
+          Type=simple
+          WorkingDirectory={{ bot_dir }}
+          ExecStart={{ bot_dir }}/venv/bin/python {{ bot_dir }}/bot.py
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: run bot
+      systemd:
+        name: tgbot
+        state: started
+        enabled: yes
+        daemon_reload: yes
